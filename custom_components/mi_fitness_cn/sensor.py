@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -30,6 +30,9 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import MiFitnessCoordinator
+
+
+_APP_TZ = timezone(timedelta(hours=8))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -64,6 +67,22 @@ SENSOR_TYPES: tuple[MiFitnessSensorDescription, ...] = (
         native_unit_of_measurement="kcal",
         state_class=SensorStateClass.TOTAL_INCREASING,
         icon="mdi:fire",
+    ),
+    MiFitnessSensorDescription(
+        key="stress",
+        name="当前压力",
+        data_key="stress",
+        native_unit_of_measurement="score",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:emoticon-neutral-outline",
+    ),
+    MiFitnessSensorDescription(
+        key="stress_avg_today",
+        name="今日平均压力",
+        data_key="stress_avg_today",
+        native_unit_of_measurement="score",
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:emoticon-neutral-outline",
     ),
     MiFitnessSensorDescription(
         key="heart_rate",
@@ -307,7 +326,7 @@ class MiFitnessSensor(CoordinatorEntity[MiFitnessCoordinator], SensorEntity):
         if key == "heart_rate":
             ts = data.get("heart_rate_ts")
             if ts:
-                attrs["last_measured"] = datetime.fromtimestamp(ts).isoformat()
+                attrs["last_measured"] = datetime.fromtimestamp(ts, _APP_TZ).isoformat()
             attrs["heart_rate_max_today"] = data.get("heart_rate_max_today")
             attrs["heart_rate_min_today"] = data.get("heart_rate_min_today")
 
@@ -315,9 +334,9 @@ class MiFitnessSensor(CoordinatorEntity[MiFitnessCoordinator], SensorEntity):
             bedtime = data.get("sleep_bedtime")
             wakeup  = data.get("sleep_wakeup")
             if bedtime:
-                attrs["bedtime"] = datetime.fromtimestamp(bedtime).isoformat()
+                attrs["bedtime"] = datetime.fromtimestamp(bedtime, _APP_TZ).isoformat()
             if wakeup:
-                attrs["wake_up_time"] = datetime.fromtimestamp(wakeup).isoformat()
+                attrs["wake_up_time"] = datetime.fromtimestamp(wakeup, _APP_TZ).isoformat()
             attrs["awake_count"]   = data.get("sleep_awake_count")
             attrs["quality"]       = data.get("sleep_quality")
             attrs["efficiency"]    = data.get("sleep_efficiency")
@@ -356,9 +375,9 @@ class MiFitnessSensor(CoordinatorEntity[MiFitnessCoordinator], SensorEntity):
             bedtime = data.get("sleep_bedtime")
             wakeup  = data.get("sleep_wakeup")
             if bedtime:
-                attrs["bedtime"] = datetime.fromtimestamp(bedtime).isoformat()
+                attrs["bedtime"] = datetime.fromtimestamp(bedtime, _APP_TZ).isoformat()
             if wakeup:
-                attrs["wake_up_time"] = datetime.fromtimestamp(wakeup).isoformat()
+                attrs["wake_up_time"] = datetime.fromtimestamp(wakeup, _APP_TZ).isoformat()
 
         elif key == "steps_today":
             attrs["distance_m"]    = data.get("distance_today")
@@ -380,10 +399,10 @@ class MiFitnessSensor(CoordinatorEntity[MiFitnessCoordinator], SensorEntity):
             # 供 FreeUI 手环卡等上层直接消费,避免铺一堆实体
             start = data.get("workout_latest_start")
             if start:
-                attrs["start"] = datetime.fromtimestamp(start).isoformat()
+                attrs["start"] = datetime.fromtimestamp(start, _APP_TZ).isoformat()
             end = data.get("workout_latest_end")
             if end:
-                attrs["end"] = datetime.fromtimestamp(end).isoformat()
+                attrs["end"] = datetime.fromtimestamp(end, _APP_TZ).isoformat()
             attrs["type_code"]   = data.get("workout_latest_type_code")
             attrs["duration_min"] = data.get("workout_latest_duration")
             attrs["distance_m"]  = data.get("workout_latest_distance")
@@ -405,11 +424,23 @@ class MiFitnessSensor(CoordinatorEntity[MiFitnessCoordinator], SensorEntity):
                 attrs["wtl_sum"] = data["training_load_wtl_sum"]
             ts = data.get("training_load_ts")
             if ts:
-                attrs["last_updated"] = datetime.fromtimestamp(ts).isoformat()
+                attrs["last_updated"] = datetime.fromtimestamp(ts, _APP_TZ).isoformat()
+
+        elif key == "stress":
+            ts = data.get("stress_ts")
+            if ts:
+                attrs["last_measured"] = datetime.fromtimestamp(ts, _APP_TZ).isoformat()
+
+        elif key == "stress_avg_today":
+            attrs["max"] = data.get("stress_max_today")
+            attrs["min"] = data.get("stress_min_today")
+            scale = data.get("stress_scale_today")
+            if scale:
+                attrs["scale"] = scale
 
         elif key == "weight":
             ts = data.get("weight_ts")
             if ts:
-                attrs["last_measured"] = datetime.fromtimestamp(ts).isoformat()
+                attrs["last_measured"] = datetime.fromtimestamp(ts, _APP_TZ).isoformat()
 
         return {k: v for k, v in attrs.items() if v is not None}

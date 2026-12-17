@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -118,16 +118,29 @@ _SPORT_TYPE_KEYS = {
 }
 
 
+# 小米运动健康的「今天」按 UTC+8 归属;HA 主机时区可能是 UTC,直接用主机本地时间
+# 会把凌晨的数据归到昨天桶里(今日步数/距离因此显示未知)。
+_APP_TZ = timezone(timedelta(hours=8))
+
+
+def _app_now() -> datetime:
+    """当前时间(数据时区 UTC+8)。"""
+    return datetime.now(_APP_TZ)
+
+
+def _app_dt(ts: float) -> datetime:
+    """时间戳 → 数据时区(UTC+8)的 datetime。"""
+    return datetime.fromtimestamp(ts, _APP_TZ)
+
+
 def _day_start_ts() -> int:
-    """Unix timestamp of 00:00 local time today."""
-    now = datetime.now()
-    return int(datetime(now.year, now.month, now.day).timestamp())
+    """今日 00:00(数据时区)的 Unix 时间戳。"""
+    return int(_app_now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 
 
 def _local_day_num() -> int:
-    """Calendar day number in LOCAL time (so daily sensors reset at local
-    midnight, not UTC midnight)."""
-    return datetime.now().toordinal()
+    """数据时区下的日历日序号(每日实体在 UTC+8 午夜重置)。"""
+    return _app_now().toordinal()
 
 
 def _parse_value(item: dict) -> Any:
@@ -202,7 +215,7 @@ def _sleep_chronotype_6(history: list[dict]) -> str:
 
     bed_hours = []
     for r in records:
-        bed_dt = datetime.fromtimestamp(r["bedtime"])
+        bed_dt = _app_dt(r["bedtime"])
         h = bed_dt.hour + bed_dt.minute / 60
         if h < 7:            # normalise midnight crossings: 00:30 → 24.5
             h += 24
@@ -297,11 +310,14 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         # The server re-sends the same interval with a new watermark as data
         # accumulates, so we DEDUPE by ts (replace) instead of summing.
         self._step_buckets: dict[str, dict] = {}
+        self._dr_keys_probed: bool = False
+        self._stress_shape_logged: bool = False
         # 运动记录库(按运动开始时间戳键):get_sport_records_by_time
         # 拉取,同键取更完整的记录(字段非空数多者胜)
         self._workouts: dict[int, dict] = {}
         # 运动记录首次 30 天回填是否已完成(避免每次轮询都拉长窗口)
         self._exercise_backfill_done: bool = False
+        self._exercise_wide_tried: bool = False
         # 未知响应形状的只记录一次的哨兵(避免日志刷屏)
         self._exercise_shape_logged: set[str] = set()
         self._unknown_feed_keys_logged: set[str] = set()
@@ -348,7 +364,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                 self._watermark = 0
                 # Clear today's step totals — they'll be rebuilt from re-fetched records.
                 # (Avoids double-counting since we accumulate into _steps_history.)
-                today_str = datetime.now().strftime("%Y-%m-%d")
+                today_str = _app_now().strftime("%Y-%m-%d")
                 self._steps_history.pop(today_str, None)
                 for _k in ("steps_today", "distance_today", "step_calories_today", "steps_hourly"):
                     self._sensor_data.pop(_k, None)
@@ -381,23 +397,25 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         # 一天,上面的午夜重置块不会再触发),昨天的残值会一直挂到出现一次
         # 超过它的运动才被顶掉(实测:刚起床什么都没干却显示昨天 43 分钟)
         if "activity_duration_today" in self._sensor_data:
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_str = _app_now().strftime("%Y-%m-%d")
             if self._sensor_data.get("activity_duration_date") != today_str:
                 self._sensor_data.pop("activity_duration_today", None)
 
-        # First refresh: fetch only 1 page to verify connectivity fast
-        # (avoids CancelledError timeout during async_config_entry_first_refresh)
-        # Subsequent polls: 30 pages to catch up through historical data quickly
+        # ── by_time 模式：按今天时间窗全量拉取，替代 by_watermark 增量流 ──
+        # （部分 CN 账号的水位流回放不到近期数据，history 会停在旧日期）
         first_refresh = not self._initial_load_done
-        max_pages = 1 if first_refresh else 30
         self._initial_load_done = True
-
+        _BY_TIME_KEYS = [
+            "steps", "heart_rate", "resting_heart_rate", "sleep",
+            "calories", "spo2", "weight", "valid_stand",
+            "intensity", "training_load", "stress",
+        ]
         try:
-            items, new_wm, errored = await self.hass.async_add_executor_job(
-                self._client.fetch_all_since,
-                self._watermark,
-                max_pages,
+            items = await self.hass.async_add_executor_job(
+                self._client.fetch_today_all_keys, _BY_TIME_KEYS
             )
+            new_wm = 0    # by_time 不使用水位，保持原水位不回退
+            errored = False
         except MiFitnessAuthError as exc:
             # ── Try silent serviceToken refresh using stored passToken ──────────
             # passToken-based auth skips 2FA (token was issued after completed 2FA).
@@ -441,12 +459,38 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         # 注意:聚合流的水位参数是过滤语义,传上次的水位会把条目全滤空,
         # 因此每次都从 0 拉全量(每天每指标一条,数据量极小)。
         dr_items: list[dict] = []
+        _dr_keys = [
+            "steps", "calories", "sleep", "heart_rate",
+            "spo2", "stress", "valid_stand", "intensity",
+        ]
+        _dr_start = _day_start_ts() - 2 * 86400
+        _dr_end = int(time.time())
+        if not self._dr_keys_probed:
+            # 每进程一次:探测还有哪些聚合 key 有数据(找活动时长/训练负荷来源)
+            self._dr_keys_probed = True
+            try:
+                await self.hass.async_add_executor_job(
+                    self._client.probe_daily_report_keys,
+                    ["intensity", "activity_duration", "training_load", "vitality",
+                     "pai", "sport", "stand", "energy"],
+                    _dr_start, _dr_end,
+                )
+            except Exception as exc:
+                _LOGGER.info("daily_report key 探测失败(忽略): %s", exc)
         try:
+            # by_time 直接取近 3 天日汇总;水位翻页从 0 起只能拿到最早的若干页
             dr_items = await self.hass.async_add_executor_job(
-                self._client.fetch_daily_reports_since, 0
+                self._client.fetch_daily_reports_by_time, _dr_keys, _dr_start, _dr_end
             )
         except MiFitnessApiError as exc:
-            _LOGGER.warning("Mi Fitness: daily_report fetch failed: %s", exc)
+            _LOGGER.warning("Mi Fitness: daily_report(by_time) fetch failed: %s", exc)
+        if not dr_items:
+            try:
+                dr_items = await self.hass.async_add_executor_job(
+                    self._client.fetch_daily_reports_since, 0
+                )
+            except MiFitnessApiError as exc:
+                _LOGGER.warning("Mi Fitness: daily_report fetch failed: %s", exc)
 
         # Dynamic interval: catching up → 30 s, up to date → 15 min,
         # repeated failures → exponential backoff (don't hammer a rate-limit).
@@ -464,7 +508,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             if catching_up:
                 _LOGGER.debug(
                     "Mi Fitness: catching up — latest_item=%s",
-                    datetime.fromtimestamp(latest_ts).strftime("%Y-%m-%d"),
+                    _app_dt(latest_ts).strftime("%Y-%m-%d"),
                 )
         elif errored:
             # No data AND a page failed → likely rate-limit / outage. Back off
@@ -534,21 +578,26 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         无法识别的形状时 WARNING 记原始 JSON(进程内最多 5 条,防刷屏)。
         """
         now = int(time.time())
-        if self._exercise_backfill_done:
+        if self._exercise_backfill_done and self._workouts:
             # 稳态:只看最近 3 天窗口,足以接住新运动,数据量小
             start = now - 3 * 86400
-        else:
-            # 首次:回填 30 天历史
+        elif self._exercise_wide_tried:
+            # 宽窗口已试过仍为空:退回 30 天,避免每轮都发大窗口请求
             start = now - 30 * 86400
+        else:
+            # 本地无记录:用约 2 年窗口回填(App 里 2025 年的运动记录也在)
+            start = now - 800 * 86400
+            self._exercise_wide_tried = True
         try:
             items = await self.hass.async_add_executor_job(
                 self._client.get_sport_records, start, now
             )
         except MiFitnessApiError as exc:
-            _LOGGER.debug("Mi Fitness: sport_records pull failed (non-fatal): %s", exc)
+            _LOGGER.debug("Mi Fitness: sport_records 拉取失败(不阻塞): %s", exc)
             return False
 
         records = self._extract_workouts(items)
+        _LOGGER.debug("Mi Fitness: sport_records 原始条数=%d 解析出=%d", len(items or []), len(records))
         if records and not self._workouts:
             _LOGGER.info(
                 "Mi Fitness: 运动记录开始入库(%d 条,最近一条 %s)",
@@ -741,18 +790,19 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
 
     def _rebuild_workout_views(self) -> None:
         """运动库 → 传感器视图:最新运动 + 今日统计 + 30 天历史列表。"""
-        # 修剪 30 天外
-        cutoff = int(time.time()) - 30 * 86400
+        # 修剪窗口放宽到约 2 年:历史运动记录(App 里 2025 年的 7 条)要保留,
+        # 否则「最新运动」会被 30 天裁剪清空而显示未知。
+        cutoff = int(time.time()) - 800 * 86400
         self._workouts = {k: v for k, v in self._workouts.items() if k >= cutoff}
 
         workouts = sorted(self._workouts.values(), key=lambda x: x["start"], reverse=True)
         history = []
         for w in workouts:
             history.append({
-                "date":     datetime.fromtimestamp(w["start"]).strftime("%Y-%m-%d %H:%M"),
+                "date":     _app_dt(w["start"]).strftime("%Y-%m-%d %H:%M"),
                 "type":     w.get("type"),
                 "type_code": w.get("type_code"),
-                "start":    datetime.fromtimestamp(w["start"]).isoformat(),
+                "start":    _app_dt(w["start"]).isoformat(),
                 "duration_min": w.get("duration_min", 0),
                 "distance_km": round((w.get("distance_m") or 0) / 1000, 2),
                 "calories": w.get("calories", 0),
@@ -765,7 +815,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         today_list = [
             {
                 "type": w.get("type"),
-                "start": datetime.fromtimestamp(w["start"]).strftime("%H:%M"),
+                "start": _app_dt(w["start"]).strftime("%H:%M"),
                 "duration_min": w.get("duration_min", 0),
                 "distance_km": round((w.get("distance_m") or 0) / 1000, 2),
                 "calories": w.get("calories", 0),
@@ -826,6 +876,15 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         today     = _day_start_ts()
         tomorrow  = today + 86400
 
+        # 诊断:daily_report 实际返回了什么
+        _dkc: dict[str, int] = {}
+        for _it in items:
+            _k = str(_it.get("key", "<无key>"))
+            _dkc[_k] = _dkc.get(_k, 0) + 1
+        _LOGGER.debug("daily_report 条数=%d key 分布=%s", len(items), _dkc)
+        if items:
+            _LOGGER.debug("daily_report 样例: %s", str(items[:2])[:600])
+
         # 睡眠日汇总:每条候选都是一段睡眠(夜间主觉/白天小睡各自一条),全部入库
         # 到全天多段模型,末尾 _rebuild_sleep_views 按醒来日聚合
         sleep_candidates: dict[int, dict] = {}
@@ -860,11 +919,13 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
 
             # ── 步数/距离/卡路里日汇总(原始流分页拿不到时的权威兜底)────────
             elif key == "steps":
-                date_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                date_str = _app_dt(ts).strftime("%Y-%m-%d")
                 if today <= ts < tomorrow:
                     # 与原始流桶合计取大:两者都是当日累计口径,daily_report 聚合
                     # 有延迟,直接覆盖会把原始流已拿到的新鲜数据压回旧值
                     # (实测:走 2km 后传感器停在聚合延迟的 1215m 就是这个原因)
+                    # 今日以官方聚合为准:原始流是「设备切片」,手机和手环各记一遍,
+                    # 直接相加会虚高(实测 84 vs App 68)。聚合值即 App 口径。
                     for k_src, k_dst in (
                         ("steps",    "steps_today"),
                         ("distance", "distance_today"),
@@ -872,15 +933,18 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                     ):
                         v_new = val.get(k_src)
                         if v_new is not None:
-                            v_old = self._sensor_data.get(k_dst) or 0
-                            self._sensor_data[k_dst] = max(v_old, v_new)
+                            self._sensor_data[k_dst] = v_new
                     # 今日历史条目与传感器同口径取大;往日以聚合值为准(允许校正)
-                    prev_rec = self._steps_history.get(date_str) or {}
+                    _LOGGER.info(
+                        "Mi Fitness daily_report 步数: date=%s steps=%s dist=%s kcal=%s",
+                        date_str, val.get("steps"), val.get("distance"), val.get("calories"),
+                    )
+                    # 今日历史条目同样以聚合为准,避免 14 天历史里出现虚高值
                     self._steps_history[date_str] = {
                         "date": date_str,
-                        "steps":    max(prev_rec.get("steps") or 0,    val.get("steps") or 0),
-                        "distance": max(prev_rec.get("distance") or 0, val.get("distance") or 0),
-                        "calories": max(prev_rec.get("calories") or 0, val.get("calories") or 0),
+                        "steps":    val.get("steps") or 0,
+                        "distance": val.get("distance") or 0,
+                        "calories": val.get("calories") or 0,
                     }
                 else:
                     self._steps_history[date_str] = {
@@ -903,8 +967,20 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                     self._sensor_data["activity_duration_today"] = max(prev, val["duration"])
                     # 记数据所属日期:跨天后靠它清掉昨日残值(见 _async_update_data 头部)
                     self._sensor_data["activity_duration_date"] = (
-                        datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                        _app_dt(ts).strftime("%Y-%m-%d")
                     )
+
+            # ── 压力日汇总(平均/最高/最低 + 各等级次数)────────────────────
+            elif key == "stress":
+                if today <= ts < tomorrow:
+                    if val.get("avg_stress") is not None:
+                        self._sensor_data["stress_avg_today"] = val["avg_stress"]
+                    if val.get("max_stress") is not None:
+                        self._sensor_data["stress_max_today"] = val["max_stress"]
+                    if val.get("min_stress") is not None:
+                        self._sensor_data["stress_min_today"] = val["min_stress"]
+                    if val.get("stress_scale"):
+                        self._sensor_data["stress_scale_today"] = val["stress_scale"]
 
             # ── 睡眠日汇总(含平均血氧):候选按 bedtime 去重后逐条入库 ────────
             elif key == "sleep":
@@ -973,6 +1049,12 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
 
     def _merge_items(self, items: list[dict]) -> None:
         """Merge new data_list items into aggregated sensor state."""
+        # 诊断:统计收到的 key 分布,定位被静默跳过的项
+        _kc: dict[str, int] = {}
+        for _it in items:
+            _k = str(_it.get("key", "<无key>"))
+            _kc[_k] = _kc.get(_k, 0) + 1
+        _LOGGER.debug("原始流 items key 分布: %s", _kc)
         now       = time.time()
         today     = _day_start_ts()
         tomorrow  = today + 86400
@@ -985,6 +1067,8 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         slow_cutoff   = now - 90 * 86400
 
         touched_step_dates: set[str] = set()
+        # 本轮步数内容签名(按日期),仅用于本轮内去重
+        seen_step_sigs: dict[str, set] = {}
         calories_today: list[dict] = []
         hr_readings: list[dict] = []
         stand_hours_today_set: set[int] = set()
@@ -1000,8 +1084,8 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             # ── Steps ─────────────────────────────────────────────────────
             if key == KEY_STEPS:
                 if ts >= recent_cutoff and isinstance(val, dict):
-                    date_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-                    hour     = datetime.fromtimestamp(ts).hour
+                    date_str = _app_dt(ts).strftime("%Y-%m-%d")
+                    hour     = _app_dt(ts).hour
                     _LOGGER.debug(
                         "Mi Fitness STEP: date=%s h=%02d steps=%s dist=%s",
                         date_str, hour, val.get("steps"), val.get("distance"),
@@ -1010,12 +1094,22 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                     # with a new watermark as data accumulates. REPLACE (not add),
                     # otherwise a day inflates by the number of re-sends.
                     day = self._step_buckets.setdefault(date_str, {})
-                    day[str(ts)] = {
+                    bucket = {
                         "steps":    val.get("steps", 0),
                         "distance": val.get("distance", 0),
                         "calories": val.get("calories", 0),
                         "hour":     hour,
                     }
+                    # 服务端会把同一区间换个时间戳重发:只在「本轮」内按内容去重。
+                    # 不能比对持久化旧桶——上一轮已入库的同内容桶会让本轮全部被跳过,
+                    # 导致今日桶永远为空(步数/距离显示未知)。
+                    sig = (bucket["hour"], bucket["steps"], bucket["distance"], bucket["calories"])
+                    seen = seen_step_sigs.setdefault(date_str, set())
+                    if sig in seen:
+                        _LOGGER.debug("Mi Fitness STEP 本轮重复桶已跳过: %s %s", date_str, sig)
+                        continue
+                    seen.add(sig)
+                    day[str(ts)] = bucket
                     touched_step_dates.add(date_str)
 
             # ── Heart rate ────────────────────────────────────────────────
@@ -1078,7 +1172,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             # ── Valid stand ───────────────────────────────────────────────
             elif key == KEY_VALID_STAND:
                 if today <= ts < tomorrow:
-                    stand_hours_today_set.add(datetime.fromtimestamp(ts).hour)
+                    stand_hours_today_set.add(_app_dt(ts).hour)
 
             # ── Intensity 逐分钟桶(该分钟有中高强度活动)──────────────────
             elif key == KEY_INTENSITY:
@@ -1102,6 +1196,20 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                     self._sensor_data["training_load_wtl_sum"] = val.get("wtl_sum", 0)
                     self._sensor_data["training_load_ts"] = ut
 
+            # ── 压力(原始流:佩戴时才有点测值,可用于自动化)──────────────
+            elif key == "stress":
+                if ts < recent_cutoff or not isinstance(val, dict):
+                    continue
+                if not self._stress_shape_logged:
+                    self._stress_shape_logged = True
+                    _LOGGER.debug("stress 原始项样例: %s", str(val)[:300])
+                v = val.get("stress")
+                if v is None:
+                    v = val.get("value")
+                if v is not None and ts > self._sensor_data.get("stress_ts", 0):
+                    self._sensor_data["stress"]    = v
+                    self._sensor_data["stress_ts"] = ts
+
             # ── 未接的 key:发现日志(每个 key 每进程只记一次)───────────────
             # 原始流偶尔出现新 key(如 training_load),记录下来便于后续接入
             elif key:
@@ -1114,7 +1222,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         # Steps: rebuild day totals from deduped buckets (sum of unique-ts values)
         if touched_step_dates:
             # prune buckets older than 14 days
-            cutoff_str = (datetime.now() - timedelta(days=14)).strftime("%Y-%m-%d")
+            cutoff_str = (_app_now() - timedelta(days=14)).strftime("%Y-%m-%d")
             self._step_buckets = {
                 d: b for d, b in self._step_buckets.items() if d >= cutoff_str
             }
@@ -1133,9 +1241,16 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                     "calories": sum(b["calories"] for b in buckets.values()),
                 }
             self._steps_history.update(daily_only)
-            today_str = datetime.fromtimestamp(today).strftime("%Y-%m-%d")
+            today_str = _app_dt(today).strftime("%Y-%m-%d")
             tb = self._step_buckets.get(today_str)
             if tb:
+                _LOGGER.debug(
+                    "Mi Fitness 原始流今日合计: steps=%s dist=%s kcal=%s(桶数=%d)",
+                    sum(b["steps"] for b in tb.values()),
+                    sum(b["distance"] for b in tb.values()),
+                    round(sum(b["calories"] for b in tb.values()), 2),
+                    len(tb),
+                )
                 self._sensor_data["steps_today"]         = sum(b["steps"]    for b in tb.values())
                 self._sensor_data["distance_today"]      = sum(b["distance"] for b in tb.values())
                 self._sensor_data["step_calories_today"] = sum(b["calories"] for b in tb.values())
@@ -1172,6 +1287,12 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         if intensity_minutes:
             cur = self._sensor_data.get("activity_duration_today") or 0
             self._sensor_data["activity_duration_today"] = max(cur, len(intensity_minutes))
+        elif "activity_duration_today" not in self._sensor_data:
+            # 今日没有任何中高强度分钟桶、聚合也没给 duration:
+            # App 显示「0 分钟」,这里显式记 0 而不是留 unknown。
+            self._sensor_data["activity_duration_today"] = 0
+            self._sensor_data["activity_duration_date"] = _app_now().strftime("%Y-%m-%d")
+            _LOGGER.debug("今日无中高强度活动记录,活动时长记 0")
 
         # Rebuild history + compute chronotype from full history (not single night)
         history_list = self._build_sleep_history_list()
@@ -1198,12 +1319,26 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         同 bedtime 取更长的 duration、补非零的评分与分段。"""
         prev = self._sleep_records.get(bedtime)
         stages_keep = stages or (prev.get("stages") if prev else [])
+        # 夜醒次数兜底:daily_report 合成的候选常给 0,会覆盖原始记录算出的次数。
+        # 先按分段「醒」态(5)连续段计数,再退到上一条记录的非零值。
+        if not awake_count and stages_keep:
+            _runs, _p = 0, None
+            for _s in sorted(stages_keep, key=lambda x: x.get("start", 0)):
+                _st = _s.get("state", 0)
+                if _st == 5 and _p != 5:
+                    _runs += 1
+                _p = _st
+            awake_count = _runs
+        if not awake_count and prev and prev.get("awake_count"):
+            awake_count = prev["awake_count"]
         if prev and duration < prev["duration"]:
-            # 旧记录更全:只吸收新的分段/评分
+            # 旧记录更全:只吸收新的分段/评分/夜醒次数
             if stages:
                 prev["stages"] = stages
             if score and not prev.get("score"):
                 prev["score"] = score
+            if awake_count and not prev.get("awake_count"):
+                prev["awake_count"] = awake_count
             return
         rec = {
             "bedtime": bedtime,
@@ -1269,17 +1404,17 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                 if overlap:
                     _LOGGER.info(
                         "Mi Fitness: 丢弃续发进会话(%s)的异席分段尾巴 %s-%s(与更晚会话重叠)",
-                        datetime.fromtimestamp(bt).strftime("%m-%d %H:%M"),
-                        datetime.fromtimestamp(t0).strftime("%m-%d %H:%M"),
-                        datetime.fromtimestamp(t1).strftime("%m-%d %H:%M"),
+                        _app_dt(bt).strftime("%m-%d %H:%M"),
+                        _app_dt(t0).strftime("%m-%d %H:%M"),
+                        _app_dt(t1).strftime("%m-%d %H:%M"),
                     )
                 else:
                     _LOGGER.info(
                         "Mi Fitness: 会话(%s)尾巴 %s-%s 与任何会话都不重叠,按孤儿分段丢弃"
                         "(主会话若随后到达会以自己的分段为准)",
-                        datetime.fromtimestamp(bt).strftime("%m-%d %H:%M"),
-                        datetime.fromtimestamp(t0).strftime("%m-%d %H:%M"),
-                        datetime.fromtimestamp(t1).strftime("%m-%d %H:%M"),
+                        _app_dt(bt).strftime("%m-%d %H:%M"),
+                        _app_dt(t0).strftime("%m-%d %H:%M"),
+                        _app_dt(t1).strftime("%m-%d %H:%M"),
                     )
                 if store is self._sleep_stages:
                     store[bt] = main
@@ -1332,11 +1467,71 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
                     0, duration - rec.get("deep", 0) - rec.get("rem", 0)
                 )
 
+    def _dedupe_sleep_records(self) -> None:
+        """同一次就寝可能被原始流和 daily_report 各入库一条(bedtime 不同),
+        窗口高度重叠时只保留信息更全的一条,避免当天睡眠被相加翻倍。"""
+        recs = sorted(self._sleep_records.values(), key=lambda r: r["bedtime"])
+        kept: list[dict] = []
+
+        def _rich(r: dict) -> tuple:
+            return (bool(r.get("score")), len(r.get("stages") or []), r.get("duration", 0))
+
+        for rec in recs:
+            dup = None
+            for k in kept:
+                overlap = min(k["wakeup"], rec["wakeup"]) - max(k["bedtime"], rec["bedtime"])
+                shorter = min(k["wakeup"] - k["bedtime"], rec["wakeup"] - rec["bedtime"])
+                if shorter > 0 and overlap / shorter >= 0.6:
+                    dup = k
+                    break
+            if dup is None:
+                kept.append(rec)
+            elif _rich(rec) > _rich(dup):
+                # 新记录信息更全:替换掉旧的
+                kept[kept.index(dup)] = rec
+                _LOGGER.debug(
+                    "睡眠去重: 保留 bedtime=%s(评分/分段更全),丢弃 %s",
+                    rec["bedtime"], dup["bedtime"],
+                )
+            else:
+                _LOGGER.debug(
+                    "睡眠去重: 丢弃重复会话 bedtime=%s(与 %s 重叠)",
+                    rec["bedtime"], dup["bedtime"],
+                )
+        # 被丢弃的记录常带独有字段(如 daily_report 的 awake_count / 评分),
+        # 直接丢会让夜醒次数、评分归零 —— 合并缺失字段而不是简单丢弃。
+        _merged = 0
+        for rec in recs:
+            if rec in kept:
+                continue
+            for k in kept:
+                overlap = min(k["wakeup"], rec["wakeup"]) - max(k["bedtime"], rec["bedtime"])
+                shorter = min(k["wakeup"] - k["bedtime"], rec["wakeup"] - rec["bedtime"])
+                if shorter <= 0 or overlap / shorter < 0.6:
+                    continue
+                for f in ("awake_count", "score", "deep", "light", "rem",
+                          "avg_hr", "max_hr", "min_hr"):
+                    if not k.get(f) and rec.get(f):
+                        k[f] = rec[f]
+                        _merged += 1
+                if not k.get("stages") and rec.get("stages"):
+                    k["stages"] = rec["stages"]
+                    _merged += 1
+                break
+        if _merged:
+            _LOGGER.debug("睡眠去重: 合并补齐 %d 个字段", _merged)
+        keep_keys = {r["bedtime"] for r in kept}
+        for k in list(self._sleep_records):
+            if k not in keep_keys:
+                self._sleep_records.pop(k, None)
+                self._sleep_stages.pop(k, None)
+
     def _rebuild_sleep_views(self) -> None:
         """按「醒来日期」把全天多段聚合成视图:
         昨晚(10/7 睡→10/8 醒)与午睡(10/8)都归入 10/8 —— 小米 App 全天睡眠同构。
         最新醒来日的合计写入传感器;_sleep_history 按醒来日供 UI 逐夜翻页。"""
         self._split_stray_sleep_tails()
+        self._dedupe_sleep_records()
         groups: dict[str, list[dict]] = {}
         for rec in self._sleep_records.values():
             if not rec.get("wakeup"):
@@ -1344,7 +1539,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             # 自报值先规整成真睡着口径再合计,防虚高值混进当天总计
             # (见 _normalize_sleep_summary)
             self._normalize_sleep_summary(rec)
-            wd = datetime.fromtimestamp(rec["wakeup"]).strftime("%Y-%m-%d")
+            wd = _app_dt(rec["wakeup"]).strftime("%Y-%m-%d")
             groups.setdefault(wd, []).append(rec)
 
         self._sleep_history = {}
@@ -1397,7 +1592,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             self._sleep_history[wd] = entry
 
         # 修剪 14 天外
-        cutoff = (datetime.now() - timedelta(days=14)).strftime("%Y-%m-%d")
+        cutoff = (_app_now() - timedelta(days=14)).strftime("%Y-%m-%d")
         self._sleep_history = {k: v for k, v in self._sleep_history.items() if k >= cutoff}
         stage_cutoff = int(time.time()) - 14 * 86400
         self._sleep_records = {k: v for k, v in self._sleep_records.items() if k >= stage_cutoff}
@@ -1410,6 +1605,11 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             entry = self._sleep_history.get(latest) or {}
             stages = [seg for x in segs for seg in (x.get("stages") or [])]
             stages.sort(key=lambda x: x["start"])
+            _LOGGER.debug(
+                "睡眠最终值: date=%s duration=%s deep=%s light=%s rem=%s awake_count=%s 分段数=%d",
+                latest, entry.get("duration"), entry.get("deep"), entry.get("light"),
+                entry.get("rem"), entry.get("awake_count"), len(stages),
+            )
             self._sensor_data.update({
                 "sleep_bedtime": entry.get("bedtime", segs[0]["bedtime"]),
                 "sleep_wakeup": entry.get("wakeup", segs[-1]["wakeup"]),
@@ -1447,6 +1647,17 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         stages_raw = val.get("items") or []
         if stages_raw:
             self._sleep_stages[bedtime] = _stages_to_list(stages_raw)
+        # 原始项没有 awake_count 字段:按分段里「醒」态(5)的连续段计数,
+        # 与 App「清醒次数」口径一致(相邻多段清醒算一次)。
+        awake_count = val.get("awake_count", 0)
+        if not awake_count and stages_raw:
+            _runs, _prev = 0, None
+            for _seg in sorted(stages_raw, key=lambda s: s.get("start_time", 0)):
+                _st = _seg.get("state", 0)
+                if _st == 5 and _prev != 5:
+                    _runs += 1
+                _prev = _st
+            awake_count = _runs
         self._upsert_sleep_record(
             bedtime,
             val.get("wake_up_time", 0),
@@ -1454,7 +1665,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             val.get("sleep_deep_duration", 0),
             val.get("sleep_light_duration", 0),
             val.get("sleep_rem_duration", val.get("rem_duration", 0)),
-            val.get("awake_count", 0),
+            awake_count,
             0,  # 原始项无小米评分,等日汇总合成条目补
             self._sleep_stages.get(bedtime, []),
             {"avg_hr": val.get("avg_hr", 0), "max_hr": val.get("max_hr", 0), "min_hr": val.get("min_hr", 0)},

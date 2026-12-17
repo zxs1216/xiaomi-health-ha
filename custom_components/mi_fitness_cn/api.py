@@ -13,6 +13,7 @@ import json
 import logging
 import random
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import requests
@@ -338,6 +339,54 @@ class MiFitnessClient:
             raise MiFitnessApiError(f"API error code {code}: {result}")
         return result.get("result", {})
 
+    def get_fitness_data_by_time(self, key: str, start_time: int, end_time: int) -> list[dict]:
+        """按时间窗拉取指定 key 的数据（by_time 端点，POST 形态；GET 会 404）。
+        参考 HUAYUE1024/mi-fitness-mcp-cn 的 _fetch_key 实现。"""
+        result = self._post(
+            "/app/v1/data/get_fitness_data_by_time",
+            {"start_time": start_time, "end_time": end_time, "key": key},
+        )
+        code = result.get("code", -1)
+        if code != 0:
+            raise MiFitnessApiError(f"API error code {code} (key={key}): {result}")
+        r = result.get("result") or {}
+        return r.get("data_list", []) or []
+
+    def fetch_today_all_keys(self, keys: list[str]) -> list[dict]:
+        """拉取今天 00:00 至今、所有 keys 的数据，合并后按时间排序。
+        替代 by_watermark 增量流——部分 CN 账号的原始水位流回放不到近期数据。"""
+        # 与 coordinator 一致:「今天」按数据时区 UTC+8 计算,避免主机时区为 UTC 时错窗
+        now = datetime.now(timezone(timedelta(hours=8)))
+        today_start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        now_ts = int(time.time())
+        all_items: list[dict] = []
+        counts: dict[str, int] = {}
+        for key in keys:
+            # 网络抖动(读超时)时重试,避免某个 key 整轮丢失
+            for attempt in (1, 2, 3):
+                try:
+                    got = self.get_fitness_data_by_time(key, today_start, now_ts)
+                    all_items.extend(got)
+                    counts[key] = len(got)
+                    if got:
+                        # 诊断:by_time 的 item 结构可能与水位流不同,先看原始形状
+                        _LOGGER.debug("by_time key=%s 样例: %s", key, str(got[:2])[:600])
+                    break
+                except MiFitnessAuthError:
+                    raise  # 401 交给 coordinator 走静默续期
+                except Exception as exc:
+                    if attempt == 3:
+                        counts[key] = -1
+                        _LOGGER.warning("by_time fetch key=%s failed: %s", key, exc)
+                    else:
+                        _LOGGER.info(
+                            "by_time key=%s 第%d次失败,3s 后重试: %s", key, attempt, exc
+                        )
+                        time.sleep(3)
+        _LOGGER.debug("by_time 拉取完成(条数,-1=失败): %s", counts)
+        all_items.sort(key=lambda x: x.get("time") or x.get("update_time") or 0)
+        return all_items
+
     def get_daily_markers(self, watermark: int = 0) -> list[dict]:
         """
         Fetch daily_mark presence indicators (which days have data for each metric).
@@ -395,6 +444,76 @@ class MiFitnessClient:
             time.sleep(0.2)
         return items
 
+    def fetch_daily_reports_by_time(
+        self, keys: list[str], start_ts: int, end_ts: int, limit: int = 100
+    ) -> list[dict]:
+        """按时间窗拉取日汇总(tag=daily_report)。
+
+        水位翻页(fetch_daily_reports_since)从 0 起只能拿到最早的若干页,
+        永远到不了今天;by_time 直接取近期,和 App「今日数据」同源。
+        """
+        items: list[dict] = []
+        for key in keys:
+            try:
+                result = self._get(
+                    "/app/v1/data/get_aggregated_fitness_data_by_time",
+                    {
+                        "key":        key,
+                        "tag":        "daily_report",
+                        "start_time": int(start_ts),
+                        "end_time":   int(end_ts),
+                        "limit":      limit,
+                    },
+                )
+            except MiFitnessAuthError:
+                raise
+            except Exception as exc:
+                _LOGGER.warning("daily_report by_time key=%s 异常: %s", key, exc)
+                continue
+            code = result.get("code", -1)
+            if code != 0:
+                _LOGGER.warning("daily_report by_time key=%s code=%s", key, code)
+                continue
+            r = result.get("result") or {}
+            for it in (r.get("data_list") or []):
+                it.setdefault("key", key)
+                it.setdefault("tag", "daily_report")
+                items.append(it)
+            time.sleep(0.2)
+        _LOGGER.debug("daily_report by_time 条数=%d", len(items))
+        return items
+
+    def probe_daily_report_keys(self, keys: list[str], start_ts: int, end_ts: int) -> dict:
+        """一次性探测哪些聚合 key 有数据(每进程只跑一次,由调用方保证)。
+        用于定位「今日活动时长 / 训练负荷」等实体缺失的数据源,不猜 key 名。"""
+        found: dict[str, int] = {}
+        for key in keys:
+            try:
+                result = self._get(
+                    "/app/v1/data/get_aggregated_fitness_data_by_time",
+                    {
+                        "key":        key,
+                        "tag":        "daily_report",
+                        "start_time": int(start_ts),
+                        "end_time":   int(end_ts),
+                        "limit":      100,
+                    },
+                )
+            except MiFitnessAuthError:
+                raise
+            except Exception as exc:
+                _LOGGER.debug("probe key=%s 异常: %s", key, exc)
+                continue
+            code = result.get("code", -1)
+            r = result.get("result") or {}
+            n = len(r.get("data_list") or [])
+            found[key] = n if code == 0 else -1
+            if n:
+                _LOGGER.debug("probe key=%s 有数据(%d 条) 样例: %s", key, n, str(r.get("data_list")[0])[:300])
+            time.sleep(0.2)
+        _LOGGER.debug("daily_report key 探测结果(条数,-1=错误码): %s", found)
+        return found
+
     def get_sport_records(self, start_ts: int, end_ts: int, max_pages: int = 20) -> list[dict]:
         """
         按时间窗拉取运动记录(秒级时间戳),next_key 分页。
@@ -420,7 +539,13 @@ class MiFitnessClient:
                     f"{str(result.get('message') or result.get('desc') or '')[:120]}"
                 )
             r = result.get("result") or {}
-            items.extend(r.get("sport_records") or [])
+            recs = r.get("sport_records") or []
+            if not recs:
+                _LOGGER.debug(
+                    "sport_records 空响应: result keys=%s 摘要=%s",
+                    list(r.keys())[:12], str(r)[:400],
+                )
+            items.extend(recs)
             if not r.get("has_more") or not r.get("next_key"):
                 break
             next_key = r.get("next_key")
