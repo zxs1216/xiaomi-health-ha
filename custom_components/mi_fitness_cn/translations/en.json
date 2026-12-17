@@ -26,5 +26,16 @@
       "reauth_successful": "Re-authentication successful, credentials refreshed.",
       "link_start_failed": "Could not obtain a login link. Please try adding again later."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "轮询间隔",
+        "description": "设置拉取健康数据的间隔,追平后按此频率刷新。",
+        "data": {
+          "scan_interval_minutes": "刷新间隔(分钟)"
+        }
+      }
+    }
   }
 }

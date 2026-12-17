@@ -12,5 +12,5 @@
   "requirements": [
     "pycryptodome>=3.15.0"
   ],
-  "version": "1.2.0-cn.6"
+  "version": "1.2.0-cn.7"
 }

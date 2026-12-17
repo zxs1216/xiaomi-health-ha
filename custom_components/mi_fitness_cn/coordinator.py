@@ -33,6 +33,7 @@ from .const import (
     KEY_VITALITY,
     KEY_VALID_STAND,
     KEY_WEIGHT,
+    CONF_SCAN_INTERVAL_MINUTES,
     SCAN_INTERVAL_MINUTES,
     STORAGE_KEY,
     STORAGE_VERSION,
@@ -287,10 +288,19 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             hass,
             _LOGGER,
             name=DOMAIN,
-            update_interval=SCAN_INTERVAL,
+            update_interval=timedelta(
+                minutes=entry.options.get(
+                    CONF_SCAN_INTERVAL_MINUTES, SCAN_INTERVAL_MINUTES
+                )
+            ),
         )
         self._client = client
         self._entry = entry
+        self._scan_interval = timedelta(
+            minutes=entry.options.get(
+                CONF_SCAN_INTERVAL_MINUTES, SCAN_INTERVAL_MINUTES
+            )
+        )
         self._entry_id = entry.entry_id
         self._store = Store(hass, STORAGE_VERSION, f"{STORAGE_KEY}_{entry.entry_id}")
         self._watermark: int = 0
@@ -504,7 +514,7 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
             # (原条件 latest_ts < now-2d 对短窗口账号永不成立:实测 CN 账号
             # 原始流窗口只有 2~3 天,重启后全量回放要按 15 分钟/页爬一小时)
             catching_up = first_refresh or latest_ts < (time.time() - 2 * 86400)
-            self.update_interval = timedelta(seconds=30) if catching_up else SCAN_INTERVAL
+            self.update_interval = timedelta(seconds=30) if catching_up else self._scan_interval
             if catching_up:
                 _LOGGER.debug(
                     "Mi Fitness: catching up — latest_item=%s",
@@ -524,8 +534,8 @@ class MiFitnessCoordinator(DataUpdateCoordinator):
         else:
             # Genuinely caught up (no items, no error).
             self._fetch_errors = 0
-            if self.update_interval != SCAN_INTERVAL:
-                self.update_interval = SCAN_INTERVAL
+            if self.update_interval != self._scan_interval:
+                self.update_interval = self._scan_interval
                 _LOGGER.debug(
                     "Mi Fitness: caught up, switching to %s min interval",
                     SCAN_INTERVAL_MINUTES,

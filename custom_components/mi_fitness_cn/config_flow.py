@@ -11,13 +11,16 @@ import asyncio
 import logging
 from typing import Any
 
+from homeassistant.core import callback
+
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlow
 
 from .auth import XiaomiLoginError, XiaomiLoginSession
 from .const import (
     CONF_C_USER_ID,
+    CONF_SCAN_INTERVAL_MINUTES,
     CONF_PASS_TOKEN,
     CONF_REGION,
     CONF_SERVICE_TOKEN,
@@ -25,6 +28,7 @@ from .const import (
     CONF_USER_ID,
     DEFAULT_REGION,
     DOMAIN,
+    SCAN_INTERVAL_MINUTES,
     REGIONS,
 )
 
@@ -35,6 +39,12 @@ class MiFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Mi Fitness."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        """启用集成的「配置」选项页。"""
+        return MiFitnessOptionsFlow()
 
     def __init__(self) -> None:
         self._region = DEFAULT_REGION
@@ -226,3 +236,27 @@ class MiFitnessConfigFlow(ConfigFlow, domain=DOMAIN):
         self._region = entry_data.get(CONF_REGION, DEFAULT_REGION)
         self._status_note = "凭证已过期,请重新在浏览器中登录"
         return await self.async_step_browser_login()
+
+
+class MiFitnessOptionsFlow(OptionsFlow):
+    """选项:轮询间隔(分钟)。"""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+
+        current = self.config_entry.options.get(
+            CONF_SCAN_INTERVAL_MINUTES, SCAN_INTERVAL_MINUTES
+        )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({
+                vol.Required(
+                    CONF_SCAN_INTERVAL_MINUTES,
+                    default=current,
+                    description="轮询间隔(分钟),1-1440。追平后按此间隔拉数据。",
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=1440)),
+            }),
+        )

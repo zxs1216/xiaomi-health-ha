@@ -19,7 +19,8 @@ CONF_PASS_TOKEN    = "pass_token"    # passToken — used for silent serviceToke
 REGIONS = ["us", "de", "sg", "cn", "ru", "i2"]
 DEFAULT_REGION = "cn"
 
-SCAN_INTERVAL_MINUTES = 15
+CONF_SCAN_INTERVAL_MINUTES = "scan_interval_minutes"
+SCAN_INTERVAL_MINUTES = 15  # 默认轮询间隔(分钟)
 
 # Approximate watermark corresponding to ~30 days before 2026-05-30.
 # Used as the default starting point on first install so users don't scan

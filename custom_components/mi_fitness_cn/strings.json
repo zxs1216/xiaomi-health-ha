@@ -26,5 +26,16 @@
       "reauth_successful": "重新认证成功,凭证已刷新。",
       "link_start_failed": "获取登录链接失败,请稍后重新添加。"
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "轮询间隔",
+        "description": "设置拉取健康数据的间隔,追平后按此频率刷新。",
+        "data": {
+          "scan_interval_minutes": "刷新间隔(分钟)"
+        }
+      }
+    }
   }
 }

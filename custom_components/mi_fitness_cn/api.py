@@ -188,7 +188,7 @@ class MiFitnessClient:
         })
         # Auth cookies are attached per candidate host in _resolve_base —
         # the working host is only known after the first request.
-        _LOGGER.warning(
+        _LOGGER.debug(
             "API session: region=%s user_id=%s c_user_id=%s "
             "ssec_len=%d tok_len=%d bases=%s",
             self.region, self.user_id, self.c_user_id,
@@ -226,7 +226,7 @@ class MiFitnessClient:
                 except Exception:
                     result = {}
                 if result.get("code") == 0:
-                    _LOGGER.warning("API base resolved: %s", base)
+                    _LOGGER.debug("API base resolved: %s", base)
                     return base
                 last_status = 200
                 _LOGGER.warning("API host %s answered but payload invalid, trying next", base)
@@ -361,11 +361,15 @@ class MiFitnessClient:
         now_ts = int(time.time())
         all_items: list[dict] = []
         counts: dict[str, int] = {}
+        # 体重/体脂是低频数据(原版水位流用 90 天窗口),今天窗口通常为空,
+        # 单独放宽到 90 天,否则「体重」永远未知。
+        weight_start = int(time.time()) - 90 * 86400
         for key in keys:
+            key_start = weight_start if key == "weight" else today_start
             # 网络抖动(读超时)时重试,避免某个 key 整轮丢失
             for attempt in (1, 2, 3):
                 try:
-                    got = self.get_fitness_data_by_time(key, today_start, now_ts)
+                    got = self.get_fitness_data_by_time(key, key_start, now_ts)
                     all_items.extend(got)
                     counts[key] = len(got)
                     if got:
